@@ -1,0 +1,27 @@
+# Per-repo caller stub — the ONLY workflow file each repo in the org needs.
+# Do not customize logic here: triggers live in the caller by GitHub's design,
+# everything else (conditions, agent, model, P1 gate) lives in the org's
+# reusable workflow.
+#
+# Place at: <repo>/.github/workflows/pr-review.yml
+# (org wiring already set: thelandbankers)
+#
+# Optional repo-specific review rules: .agents/skills/<repo>-review-guide.md
+# (see repo-skill-example.md). Repo context for the agent: AGENTS.md at repo root.
+name: PR Review by OpenHands
+
+on:
+  pull_request:
+    types: [labeled, review_requested, ready_for_review]
+    # Add `synchronize` org-wide later if you want re-review on every push
+    # (enable "dismiss stale approvals" in branch protection first).
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-review:
+    uses: thelandbankers/shared-workflows/.github/workflows/pr-review.reusable.yml@org-v1
+    secrets: inherit
