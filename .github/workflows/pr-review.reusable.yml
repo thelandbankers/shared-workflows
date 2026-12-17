@@ -1,0 +1,83 @@
+# ORG-LEVEL reusable PR-review workflow — the agent. Defined ONCE; every repo
+# calls it with a ~12-line stub. Per-repo and org-wide behavior changes never
+# touch this file except for deliberate version bumps.
+#
+# Lives at: thelandbankers/shared-workflows/.github/workflows/pr-review.reusable.yml
+#
+# Prerequisites (one-time):
+#   1. thelandbankers/agent-extensions — fork of OpenHands/extensions with the org
+#      baseline skill added at skills/code-review-org/SKILL.md; cut a tag
+#      (e.g. `org-v1`) and use it as extensions-version below.
+#   2. Org-level secret LLM_API_KEY (Org Settings → Secrets → Actions),
+#      scoped to the repos that should use this workflow.
+#   3. If your org restricts allowed Actions, allow-list:
+#      OpenHands/extensions, thelandbankers/agent-extensions, thelandbankers/shared-workflows.
+#
+# Trigger note: GitHub puts `on:` triggers in the CALLING repo's workflow —
+# that is why each repo still needs the small stub. Everything else
+# (conditions, agent, model, P1 gate) lives here, so handle changes and
+# policy changes are org-wide single-file edits.
+name: PR Review by OpenHands (org reusable)
+
+on:
+  workflow_call:
+    secrets:
+      LLM_API_KEY:
+        required: false   # callers pass `secrets: inherit`
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-review:
+    # This condition reads the CALLER's pull_request event, so repos stay dumb stubs.
+    if: >-
+      github.event.pull_request.draft == false && (
+        github.event.label.name == 'review-this' ||
+        github.event.action == 'ready_for_review' ||
+        github.event.requested_reviewer.login == 'bikashpatra769001'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run OpenHands PR Review
+        id: review
+        uses: OpenHands/extensions/plugins/pr-review@main   # pin to an upstream tag once stable
+        with:
+          llm-model: anthropic/claude-sonnet-4-5-20250929
+          # Org fork of the extensions registry = home of the org-wide baseline skill.
+          extensions-repo: thelandbankers/agent-extensions
+          # Your own tag: bumping it rolls the new policy out to every repo at once;
+          # rolling back = repoint. Periodically sync the fork with upstream.
+          extensions-version: org-v1
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # use-sub-agents: 'true'   # optional: per-file review for very large PRs (costly)
+          # require-evidence: 'true' # optional: PRs must prove the change works end-to-end
+
+      - name: Submit verdict (P1 gate)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AUTO_APPROVE: 'false'   # set 'true' only after the shadow phase proves P1 precision
+        run: |
+          sleep 10
+          BODY="$(gh pr view "$PR_NUMBER" --json reviews \
+            --jq '[.reviews[] | select(.author.login | contains("github-actions"))] | last | .body // ""')"
+          echo "----- latest bot review body -----"
+          echo "$BODY"
+          echo "----------------------------------"
+          if printf '%s' "$BODY" | grep -q 'VERDICT: REQUEST_CHANGES'; then
+            gh pr review "$PR_NUMBER" --request-changes \
+              --body "🔴 **Changes requested:** the automated review above found at least one P1 (must fix before merge)."
+          elif printf '%s' "$BODY" | grep -q 'VERDICT: APPROVE' && [ "$AUTO_APPROVE" = 'true' ]; then
+            gh pr review "$PR_NUMBER" --approve \
+              --body "✅ **Approved:** no P1 findings in the automated review above."
+          else
+            echo "No verdict submitted (shadow mode, or the review lacked a VERDICT footer)."
+          fi
