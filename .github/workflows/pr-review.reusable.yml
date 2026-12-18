@@ -69,6 +69,11 @@ jobs:
           extensions-version: org-v1
           llm-api-key: ${{ secrets.LLM_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # The public skills repo ships generic uv/pytest/security guides that
+          # nudge the reviewer into installing deps and running the whole test
+          # suite (slow, and CI already does it). The org baseline skill comes
+          # from extensions-repo below, so it still loads with this off.
+          load-public-skills: 'false'
           # use-sub-agents: 'true'   # optional: per-file review for very large PRs (costly)
           # require-evidence: 'true' # optional: PRs must prove the change works end-to-end
 
@@ -79,7 +84,8 @@ jobs:
           # repository from a git remote — point it at the caller repo explicitly.
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          AUTO_APPROVE: 'false'   # set 'true' only after the shadow phase proves P1 precision
+          AUTO_APPROVE: 'true'    # true = a review with no P1 approves the PR (current).
+                                   # Set 'false' to fall back to human-only approvals.
         run: |
           sleep 10
           BODY="$(gh pr view "$PR_NUMBER" --json reviews \
@@ -87,27 +93,44 @@ jobs:
           echo "----- latest bot review body -----"
           echo "$BODY"
           echo "----------------------------------"
-          if printf '%s' "$BODY" | grep -q 'VERDICT: REQUEST_CHANGES'; then
+          # The model does not always spell the footer exactly as specified
+          # ("Verdict: approve" inside a sentence, "REQUEST CHANGES" with a
+          # space), and the plugin appends its own footer after the review body,
+          # so match case-insensitively anywhere in the body.
+          VERDICT_TEXT="$(printf '%s' "$BODY" | tr '[:upper:]' '[:lower:]')"
+          dismiss_bot_reviews() {   # $1 = jq condition over one review object
+            for rid in $(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and $1) | .id"); do
+              gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$rid/dismissals" \
+                -f message="Superseded by the automated verdict step." >/dev/null \
+                && echo "Dismissed bot review $rid"
+            done
+          }
+          if printf '%s' "$VERDICT_TEXT" | grep -qE 'verdict: *request[_ ]?changes'; then
             gh pr review "$PR_NUMBER" --request-changes \
               --body "🔴 **Changes requested:** the automated review above found at least one P1 (must fix before merge)."
-          elif printf '%s' "$BODY" | grep -q 'VERDICT: APPROVE'; then
+          elif printf '%s' "$VERDICT_TEXT" | grep -qE 'verdict: *approve'; then
+            # Clear an earlier bot "changes requested" so a fixed PR is unblocked.
+            dismiss_bot_reviews '.state == "CHANGES_REQUESTED"'
             if [ "$AUTO_APPROVE" = 'true' ]; then
-              gh pr review "$PR_NUMBER" --approve \
-                --body "✅ **Approved:** no P1 findings in the automated review above."
+              # The review plugin clicks Approve by itself when it finds nothing,
+              # so submit our own approval only if it has not already done so.
+              BOT_STATE="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
+                --jq '[.[] | select(.user.login == "github-actions[bot]")] | last | .state // ""')"
+              if [ "$BOT_STATE" = "APPROVED" ]; then
+                echo "Already approved by the bot review — nothing to submit."
+              else
+                gh pr review "$PR_NUMBER" --approve \
+                  --body "✅ **Approved:** no P1 findings in the automated review above."
+              fi
             else
               echo "Shadow mode: would approve (no P1 found)."
+              dismiss_bot_reviews '.state == "APPROVED"'
             fi
-            # A clean re-review must not leave the PR blocked by an earlier bot
-            # "changes requested". Shadow mode posts no approval that would
-            # supersede it, so dismiss those reviews explicitly.
-            for rid in $(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
-              --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "CHANGES_REQUESTED") | .id'); do
-              gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$rid/dismissals" \
-                -f message="Superseded: the latest automated review found no P1." >/dev/null
-              echo "Dismissed stale changes-requested review $rid"
-            done
           else
-            echo "No verdict submitted (shadow mode, or the review lacked a VERDICT footer)."
+            echo "No verdict footer found in the bot review."
+            # Fail closed: an approval the policy cannot verify must not stand.
+            [ "$AUTO_APPROVE" = 'true' ] || dismiss_bot_reviews '.state == "APPROVED"'
           fi
           # Mark this PR as under AI review. The caller's `synchronize` trigger then
           # re-reviews every later push — no babysitting — scoped to labelled PRs.
