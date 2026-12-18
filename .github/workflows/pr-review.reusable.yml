@@ -37,18 +37,29 @@ permissions:
 jobs:
   pr-review:
     # This condition reads the CALLER's pull_request event, so repos stay dumb stubs.
+    # `synchronize` (a push to the PR branch) re-reviews automatically, but ONLY for
+    # PRs the agent has already reviewed once — those carry the `ai-review` label,
+    # which the verdict step below adds. Without that scope every push in every repo
+    # would start a full LLM review.
     if: >-
       github.event.pull_request.draft == false && (
         github.event.label.name == 'review-this' ||
         github.event.action == 'ready_for_review' ||
-        github.event.requested_reviewer.login == 'bikashpatra769001'
+        github.event.requested_reviewer.login == 'bikashpatra769001' ||
+        (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'ai-review'))
       )
     runs-on: ubuntu-latest
+    # Guardrail: a review normally takes ~2-5 min. Kill runaway agent loops or
+    # provider stalls so a single PR can't burn tokens and minutes indefinitely.
+    timeout-minutes: 20
     steps:
       - name: Run OpenHands PR Review
         id: review
         uses: OpenHands/extensions/plugins/pr-review@main   # pin to an upstream tag once stable
         with:
+          # LLM: OpenRouter + GLM. LiteLLM provider prefix "openrouter/" + OpenRouter model id.
+          # Alternatives: z-ai/glm-5.4 (newest flagship, pricier), z-ai/glm-5.3-flash (cheapest).
+          # Comma-separate several models to A/B test; one is picked at random per review.
           llm-model: openrouter/z-ai/glm-5.3
           llm-base-url: https://openrouter.ai/api/v1
           # Org fork of the extensions registry = home of the org-wide baseline skill.
@@ -64,6 +75,8 @@ jobs:
       - name: Submit verdict (P1 gate)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The job never checks the PR repo into the workspace, so gh cannot infer the
+          # repository from a git remote — point it at the caller repo explicitly.
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           AUTO_APPROVE: 'false'   # set 'true' only after the shadow phase proves P1 precision
@@ -77,9 +90,30 @@ jobs:
           if printf '%s' "$BODY" | grep -q 'VERDICT: REQUEST_CHANGES'; then
             gh pr review "$PR_NUMBER" --request-changes \
               --body "🔴 **Changes requested:** the automated review above found at least one P1 (must fix before merge)."
-          elif printf '%s' "$BODY" | grep -q 'VERDICT: APPROVE' && [ "$AUTO_APPROVE" = 'true' ]; then
-            gh pr review "$PR_NUMBER" --approve \
-              --body "✅ **Approved:** no P1 findings in the automated review above."
+          elif printf '%s' "$BODY" | grep -q 'VERDICT: APPROVE'; then
+            if [ "$AUTO_APPROVE" = 'true' ]; then
+              gh pr review "$PR_NUMBER" --approve \
+                --body "✅ **Approved:** no P1 findings in the automated review above."
+            else
+              echo "Shadow mode: would approve (no P1 found)."
+            fi
+            # A clean re-review must not leave the PR blocked by an earlier bot
+            # "changes requested". Shadow mode posts no approval that would
+            # supersede it, so dismiss those reviews explicitly.
+            for rid in $(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "CHANGES_REQUESTED") | .id'); do
+              gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$rid/dismissals" \
+                -f message="Superseded: the latest automated review found no P1." >/dev/null
+              echo "Dismissed stale changes-requested review $rid"
+            done
           else
             echo "No verdict submitted (shadow mode, or the review lacked a VERDICT footer)."
+          fi
+          # Mark this PR as under AI review. The caller's `synchronize` trigger then
+          # re-reviews every later push — no babysitting — scoped to labelled PRs.
+          if [ -n "$BODY" ]; then
+            gh api "repos/$GH_REPO/labels/ai-review" --silent >/dev/null 2>&1 \
+              || gh api -X POST "repos/$GH_REPO/labels" -f name=ai-review -f color=6f42c1 \
+                   -f description="Re-reviewed by the PR-review agent on every push" --silent >/dev/null
+            gh pr edit "$PR_NUMBER" --add-label ai-review
           fi
