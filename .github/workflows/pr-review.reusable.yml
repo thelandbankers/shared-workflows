@@ -179,7 +179,7 @@ jobs:
             '[.[] | select(.user.login == "github-actions[bot]"
                            and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
           COUNTS="$(printf '%s\n%s' "$INLINES" "$BODY" | jq -R -s '
-            {critical:    ([scan("🔴")]          | length),
+            {critical:    ([scan("🔴|\\[P1\\]|\\*\\*Critical|\\(Critical")] | length),
              important:   ([scan("🟠")]          | length),
              suggestion:  ([scan("🟡")]          | length)}')"
           NOW=$(date +%s)
