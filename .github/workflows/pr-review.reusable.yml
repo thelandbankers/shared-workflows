@@ -81,39 +81,46 @@ jobs:
           AUTO_APPROVE: 'true'    # true = an APPROVE with no Critical passes through.
         run: |
           sleep 10
-          # The plugin posts ONE agent review per run with event APPROVE / COMMENT /
-          # REQUEST_CHANGES, findings labelled 🔴 Critical / 🟠 Important / 🟡 Suggestion.
-          # Its event is the primary signal; the 🔴 marker is only an override that
-          # catches "APPROVE but the body says Critical".
-          GATE_MARKER='automated review above|automated review was inconclusive'
-          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and .state != \"PENDING\")
-                  | select((.body // \"\") | test(\"$GATE_MARKER\"; \"i\") | not)] | last")"
+          # The plugin submits the real review (APPROVE / COMMENT / REQUEST_CHANGES,
+          # findings labelled 🔴 Critical / 🟠 Important / 🟡 Suggestion) and then a
+          # SECOND, footer-only COMMENT review, because review bodies cannot be
+          # edited. Skip our own gate echo and that footer, and prefer a review that
+          # actually carries a verdict.
+          pick_agent='[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")
+             | select((.body // "") | test("automated review above|automated review was inconclusive"; "i") | not)
+             | select((.body // "") | test("^\\s*Footer for the") | not)]
+            | (map(select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")) | last) // last'
+          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" --jq "$pick_agent")"
           BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
           STATE="$(printf '%s' "$AGENT" | jq -r '.state // ""')"
+          RID="$(printf '%s' "$AGENT" | jq -r '.id // ""')"
           COMMIT="$(printf '%s' "$AGENT" | jq -r '.commit_id // ""')"
-          echo "----- agent review: $STATE @ ${COMMIT:0:7} -----"
+          echo "----- agent review: ${STATE:-none} @ ${COMMIT:0:7} (id ${RID:-none}) -----"
           echo "$BODY"
           echo "----------------------------------"
+          # Inline comments belonging to THIS review only — they accumulate across
+          # runs, so an unscoped count reports every previous run's findings too.
           INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq "[.[] | select(.user.login == \"github-actions[bot]\") | .body] | join(\"\\n\")")"
+            --jq --arg rid "$RID" \
+            '[.[] | select(.user.login == "github-actions[bot]"
+                           and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
           # Critical marker: the emoji, the old [P1] tag, or a bolded Critical heading.
           if printf '%s' "$INLINES$BODY" | grep -qE '🔴|\[P1\]|\*\*Critical'; then
             CRITICAL=1
           else
             CRITICAL=0
           fi
-          echo "agent_state=$STATE critical_marker=$CRITICAL"
+          echo "agent_state=${STATE:-none} critical_marker=$CRITICAL"
 
-          DECISION=inconclusive
-          if [ "$STATE" = "CHANGES_REQUESTED" ]; then
+          # A Critical finding blocks by definition, whatever event the agent chose.
+          if [ "$CRITICAL" = 1 ]; then
             DECISION=block
             gh pr review "$PR_NUMBER" --request-changes \
               --body "🔴 **Changes requested:** the automated review above found at least one Critical issue (must fix before merge)."
-          elif [ "$STATE" = "APPROVED" ] && [ "$CRITICAL" = 1 ]; then
+          elif [ "$STATE" = "CHANGES_REQUESTED" ]; then
             DECISION=block
             gh pr review "$PR_NUMBER" --request-changes \
-              --body "🔴 **Changes requested:** the review approved, but its own body carries a Critical finding — treating that as blocking."
+              --body "🔴 **Changes requested:** the automated review above requested changes."
           elif [ "$STATE" = "APPROVED" ]; then
             DECISION=approve
             if [ "$AUTO_APPROVE" = 'true' ]; then
@@ -122,7 +129,8 @@ jobs:
               echo "Shadow mode: would approve (no Critical found)."
             fi
           else
-            # COMMENT, no review at all, or a state we do not recognise: fail closed.
+            # COMMENT with no Critical, no review at all, or an unrecognised state.
+            DECISION=inconclusive
             gh pr review "$PR_NUMBER" --comment \
               --body "⚠️ **Automated review was inconclusive** (agent state: ${STATE:-none}). A human must decide."
           fi
@@ -157,14 +165,19 @@ jobs:
           PR="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" \
             --json additions,deletions,changedFiles,author \
             --jq '{additions,deletions,files:.changedFiles,author:.author.login}')"
-          # The agent's own review — never the gate's echo, which would be circular.
-          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")
-                   | select((.body // "") | test("automated review above|automated review was inconclusive"; "i") | not)]
-                  | last')"
+          # Same selection rule as the gate: the agent's verdict review, never our
+          # own echo and never the plugin's footer-only comment.
+          pick_agent='[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")
+             | select((.body // "") | test("automated review above|automated review was inconclusive"; "i") | not)
+             | select((.body // "") | test("^\\s*Footer for the") | not)]
+            | (map(select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")) | last) // last'
+          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" --jq "$pick_agent")"
           BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
+          RID="$(printf '%s' "$AGENT" | jq -r '.id // ""')"
           INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body] | join("\n")')"
+            --jq --arg rid "$RID" \
+            '[.[] | select(.user.login == "github-actions[bot]"
+                           and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
           COUNTS="$(printf '%s\n%s' "$INLINES" "$BODY" | jq -R -s '
             {critical:    ([scan("🔴")]          | length),
              important:   ([scan("🟠")]          | length),
