@@ -101,7 +101,7 @@ jobs:
           # Inline comments belonging to THIS review only — they accumulate across
           # runs, so an unscoped count reports every previous run's findings too.
           INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq --arg rid "$RID" \
+            | jq -r --arg rid "$RID" \
             '[.[] | select(.user.login == "github-actions[bot]"
                            and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
           # Critical marker: the emoji, the old [P1] tag, or a bolded Critical heading.
@@ -175,7 +175,7 @@ jobs:
           BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
           RID="$(printf '%s' "$AGENT" | jq -r '.id // ""')"
           INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq --arg rid "$RID" \
+            | jq -r --arg rid "$RID" \
             '[.[] | select(.user.login == "github-actions[bot]"
                            and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
           COUNTS="$(printf '%s\n%s' "$INLINES" "$BODY" | jq -R -s '
