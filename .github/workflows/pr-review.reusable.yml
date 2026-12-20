@@ -174,10 +174,15 @@ jobs:
           AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" --jq "$pick_agent")"
           BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
           RID="$(printf '%s' "$AGENT" | jq -r '.id // ""')"
-          INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            | jq -r --arg rid "$RID" \
+          # Inline comments of THIS review, kept as an array so findings can be
+          # counted exactly (one comment = one finding) rather than by mentions.
+          INLINE_ARR="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
+            | jq -c --arg rid "$RID" \
             '[.[] | select(.user.login == "github-actions[bot]"
-                           and (.pull_request_review_id | tostring) == $rid) | .body] | join("\n")')"
+                           and (.pull_request_review_id | tostring) == $rid) | .body]')"
+          INLINES="$(printf '%s' "$INLINE_ARR" | jq -r 'join("\n")')"
+          CRIT_INLINE="$(printf '%s' "$INLINE_ARR" \
+            | jq '[.[] | select(test("🔴|\\[P1\\]|\\*\\*Critical|\\(Critical"))] | length')"
           COUNTS="$(printf '%s\n%s' "$INLINES" "$BODY" | jq -R -s '
             {critical:    ([scan("🔴|\\[P1\\]|\\*\\*Critical|\\(Critical")] | length),
              important:   ([scan("🟠")]          | length),
@@ -188,10 +193,12 @@ jobs:
             --arg repo "$GH_REPO" --argjson pr "$PR_NUMBER" \
             --arg agent_state "${AGENT_STATE:-none}" --arg decision "${DECISION:-none}" \
             --arg critical "${CRITICAL:-0}" --argjson c "$COUNTS" \
+            --argjson crit_inline "${CRIT_INLINE:-0}" \
             --argjson prj "$PR" --argjson dur "$(( NOW - ${T0:-$NOW} ))" \
             --arg model "$MODEL" --arg skill "$SKILL_VERSION" --arg url "$RUN_URL" \
             '{at:$at, repo:$repo, pr:$pr, agent_state:$agent_state, gate:$decision,
-              critical_marker:($critical|tonumber? // 0), critical:$c.critical,
+              critical_marker:($critical|tonumber? // 0), critical_findings:$crit_inline,
+              critical_mentions:$c.critical,
               important:$c.important, suggestion:$c.suggestion,
               additions:$prj.additions, deletions:$prj.deletions, files:$prj.files,
               author:$prj.author, duration_s:$dur, model:$model,
