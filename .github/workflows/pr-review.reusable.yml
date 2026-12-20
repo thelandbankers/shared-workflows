@@ -49,7 +49,7 @@ jobs:
       # Single source of truth for model + skill tag: the review step and the
       # receipt read these; never hard-code the model in two places.
       REVIEW_MODEL: openrouter/z-ai/glm-5.3
-      REVIEW_SKILL_VERSION: org-v2
+      REVIEW_SKILL_VERSION: org-skill-v2
     # Guardrail: a review normally takes ~2-5 min. Kill runaway agent loops or
     # provider stalls so a single PR can't burn tokens and minutes indefinitely.
     timeout-minutes: 20
@@ -73,48 +73,62 @@ jobs:
           load-public-skills: 'false'
 
       - name: Submit verdict (P1 gate)
+        id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          AUTO_APPROVE: 'true'    # true = a review with no Critical approves the PR.
+          AUTO_APPROVE: 'true'    # true = an APPROVE with no Critical passes through.
         run: |
           sleep 10
-          # The plugin posts ONE review per run: event APPROVE/COMMENT/REQUEST_CHANGES,
-          # inline comments prefixed 🔴 Critical / 🟠 Important / 🟡 Suggestion.
-          # Derive the verdict from that, not from a model-written footer.
-          REVIEW="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")]
-                  | last')"
-          BODY="$(printf '%s' "$REVIEW" | jq -r '.body // ""')"
-          STATE="$(printf '%s' "$REVIEW" | jq -r '.state // ""')"
-          echo "----- latest bot review: $STATE -----"
+          # The plugin posts ONE agent review per run with event APPROVE / COMMENT /
+          # REQUEST_CHANGES, findings labelled 🔴 Critical / 🟠 Important / 🟡 Suggestion.
+          # Its event is the primary signal; the 🔴 marker is only an override that
+          # catches "APPROVE but the body says Critical".
+          GATE_MARKER='automated review above|automated review was inconclusive'
+          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
+            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and .state != \"PENDING\")
+                  | select((.body // \"\") | test(\"$GATE_MARKER\"; \"i\") | not)] | last")"
+          BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
+          STATE="$(printf '%s' "$AGENT" | jq -r '.state // ""')"
+          COMMIT="$(printf '%s' "$AGENT" | jq -r '.commit_id // ""')"
+          echo "----- agent review: $STATE @ ${COMMIT:0:7} -----"
           echo "$BODY"
           echo "----------------------------------"
           INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body] | join("\n")')"
-          CRITICAL=0
-          if printf '%s' "$INLINES" | grep -qE '🔴|critical'; then CRITICAL=1; fi
-          if printf '%s' "$BODY"   | grep -qiE '🔴|\bcritical\b'; then CRITICAL=1; fi
-          echo "critical_marker=$CRITICAL state=$STATE"
+            --jq "[.[] | select(.user.login == \"github-actions[bot]\") | .body] | join(\"\\n\")")"
+          # Critical marker: the emoji, the old [P1] tag, or a bolded Critical heading.
+          if printf '%s' "$INLINES$BODY" | grep -qE '🔴|\[P1\]|\*\*Critical'; then
+            CRITICAL=1
+          else
+            CRITICAL=0
+          fi
+          echo "agent_state=$STATE critical_marker=$CRITICAL"
 
-          # Our own decision, posted as a second review so branch protection and
-          # humans see one authoritative line.
-          if [ "$CRITICAL" = 1 ] || [ "$STATE" = "CHANGES_REQUESTED" ]; then
+          DECISION=inconclusive
+          if [ "$STATE" = "CHANGES_REQUESTED" ]; then
+            DECISION=block
             gh pr review "$PR_NUMBER" --request-changes \
               --body "🔴 **Changes requested:** the automated review above found at least one Critical issue (must fix before merge)."
-          elif [ "$STATE" = "APPROVED" ] && [ "$CRITICAL" = 0 ]; then
+          elif [ "$STATE" = "APPROVED" ] && [ "$CRITICAL" = 1 ]; then
+            DECISION=block
+            gh pr review "$PR_NUMBER" --request-changes \
+              --body "🔴 **Changes requested:** the review approved, but its own body carries a Critical finding — treating that as blocking."
+          elif [ "$STATE" = "APPROVED" ]; then
+            DECISION=approve
             if [ "$AUTO_APPROVE" = 'true' ]; then
-              echo "Review state is APPROVED with no Critical marker — plugin already approved; nothing to submit."
+              echo "Agent approved with no Critical marker — nothing further to submit."
             else
               echo "Shadow mode: would approve (no Critical found)."
             fi
           else
-            # COMMENT, no review, or state/marker disagreement: fail closed.
-            echo "Inconclusive review (state=$STATE critical=$CRITICAL). Not approving."
+            # COMMENT, no review at all, or a state we do not recognise: fail closed.
             gh pr review "$PR_NUMBER" --comment \
-              --body "⚠️ Automated review was inconclusive (state=$STATE). A human must decide."
+              --body "⚠️ **Automated review was inconclusive** (agent state: ${STATE:-none}). A human must decide."
           fi
+          echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
+          echo "agent_state=${STATE:-none}" >> "$GITHUB_OUTPUT"
+          echo "critical=$CRITICAL" >> "$GITHUB_OUTPUT"
 
           # Mark this PR as under AI review. The caller's `synchronize` trigger then
           # re-reviews every later push — no babysitting — scoped to labelled PRs.
@@ -135,27 +149,37 @@ jobs:
           MODEL: ${{ env.REVIEW_MODEL }}
           SKILL_VERSION: ${{ env.REVIEW_SKILL_VERSION }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DECISION: ${{ steps.gate.outputs.decision }}
+          AGENT_STATE: ${{ steps.gate.outputs.agent_state }}
+          CRITICAL: ${{ steps.gate.outputs.critical }}
         run: |
           set -uo pipefail
           PR="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" \
             --json additions,deletions,changedFiles,author \
             --jq '{additions,deletions,files:.changedFiles,author:.author.login}')"
-          REVIEW="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")] | last | .state // "none"')"
-          COUNTS="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body]
-                  | {critical: (map(select(test("🔴"))) | length),
-                     important: (map(select(test("🟠"))) | length),
-                     suggestion: (map(select(test("🟡"))) | length)}')"
+          # The agent's own review — never the gate's echo, which would be circular.
+          AGENT="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")
+                   | select((.body // "") | test("automated review above|automated review was inconclusive"; "i") | not)]
+                  | last')"
+          BODY="$(printf '%s' "$AGENT" | jq -r '.body // ""')"
+          INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body] | join("\n")')"
+          COUNTS="$(printf '%s\n%s' "$INLINES" "$BODY" | jq -R -s '
+            {critical:    ([scan("🔴")]          | length),
+             important:   ([scan("🟠")]          | length),
+             suggestion:  ([scan("🟡")]          | length)}')"
           NOW=$(date +%s)
           jq -n \
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg repo "$GH_REPO" --argjson pr "$PR_NUMBER" \
-            --arg verdict "$REVIEW" --argjson c "$COUNTS" \
+            --arg agent_state "${AGENT_STATE:-none}" --arg decision "${DECISION:-none}" \
+            --arg critical "${CRITICAL:-0}" --argjson c "$COUNTS" \
             --argjson prj "$PR" --argjson dur "$(( NOW - ${T0:-$NOW} ))" \
             --arg model "$MODEL" --arg skill "$SKILL_VERSION" --arg url "$RUN_URL" \
-            '{at:$at, repo:$repo, pr:$pr, verdict:$verdict,
-              critical:$c.critical, important:$c.important, suggestion:$c.suggestion,
+            '{at:$at, repo:$repo, pr:$pr, agent_state:$agent_state, gate:$decision,
+              critical_marker:($critical|tonumber? // 0), critical:$c.critical,
+              important:$c.important, suggestion:$c.suggestion,
               additions:$prj.additions, deletions:$prj.deletions, files:$prj.files,
               author:$prj.author, duration_s:$dur, model:$model,
               skill_version:$skill, run_url:$url}' | tee -a receipt.jsonl
