@@ -5,25 +5,23 @@
 # Lives at: thelandbankers/shared-workflows/.github/workflows/pr-review.reusable.yml
 #
 # Prerequisites (one-time):
-#   1. thelandbankers/agent-extensions — fork of OpenHands/extensions with the org
-#      baseline skill added at skills/code-review-org/SKILL.md; cut a tag
-#      (e.g. `org-v1`) and use it as extensions-version below.
-#   2. Org-level secret LLM_API_KEY (Org Settings → Secrets → Actions),
+#   1. Org-level secret LLM_API_KEY (Org Settings → Secrets → Actions),
 #      scoped to the repos that should use this workflow.
+#   2. The org review policy ships as a PROJECT SKILL in each repo's
+#      .agents/skills/code-review-org/SKILL.md (the rollout script adds it).
+#      The pr-review plugin only loads skills from the base-branch checkout
+#      (.agents/skills/) and its own plugin dir — an extensions-repo fork is
+#      NOT a skills source. Repo-specific rules: .agents/skills/<repo>-review-guide.md.
 #   3. If your org restricts allowed Actions, allow-list:
-#      OpenHands/extensions, thelandbankers/agent-extensions, thelandbankers/shared-workflows.
+#      OpenHands/extensions, thelandbankers/shared-workflows.
 #
 # Trigger note: GitHub puts `on:` triggers in the CALLING repo's workflow —
 # that is why each repo still needs the small stub. Everything else
-# (conditions, agent, model, P1 gate) lives here, so handle changes and
-# policy changes are org-wide single-file edits.
+# (conditions, agent, model, verdict gate) lives here.
 name: PR Review by OpenHands (org reusable)
 
 on:
   workflow_call:
-    secrets:
-      LLM_API_KEY:
-        required: false   # callers pass `secrets: inherit`
 
 concurrency:
   group: pr-review-${{ github.event.pull_request.number }}
@@ -36,11 +34,9 @@ permissions:
 
 jobs:
   pr-review:
-    # This condition reads the CALLER's pull_request event, so repos stay dumb stubs.
     # `synchronize` (a push to the PR branch) re-reviews automatically, but ONLY for
     # PRs the agent has already reviewed once — those carry the `ai-review` label,
-    # which the verdict step below adds. Without that scope every push in every repo
-    # would start a full LLM review.
+    # which the verdict step below adds.
     if: >-
       github.event.pull_request.draft == false && (
         github.event.label.name == 'review-this' ||
@@ -49,89 +45,77 @@ jobs:
         (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'ai-review'))
       )
     runs-on: ubuntu-latest
+    env:
+      # Single source of truth for model + skill tag: the review step and the
+      # receipt read these; never hard-code the model in two places.
+      REVIEW_MODEL: openrouter/z-ai/glm-5.3
+      REVIEW_SKILL_VERSION: org-v2
     # Guardrail: a review normally takes ~2-5 min. Kill runaway agent loops or
     # provider stalls so a single PR can't burn tokens and minutes indefinitely.
     timeout-minutes: 20
     steps:
+      - name: Start clock
+        id: clock
+        run: echo "t0=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Run OpenHands PR Review
         id: review
         uses: OpenHands/extensions/plugins/pr-review@main   # pin to an upstream tag once stable
         with:
-          # LLM: OpenRouter + GLM. LiteLLM provider prefix "openrouter/" + OpenRouter model id.
-          # Alternatives: z-ai/glm-5.4 (newest flagship, pricier), z-ai/glm-5.3-flash (cheapest).
-          # Comma-separate several models to A/B test; one is picked at random per review.
-          llm-model: openrouter/z-ai/glm-5.3
+          llm-model: ${{ env.REVIEW_MODEL }}
           llm-base-url: https://openrouter.ai/api/v1
-          # Org fork of the extensions registry = home of the org-wide baseline skill.
+          # Org fork only swaps the plugin CODE. It is not a skills source; see
+          # the note at the top of this file for where the org skill must live.
           extensions-repo: thelandbankers/agent-extensions
-          # Your own tag: bumping it rolls the new policy out to every repo at once;
-          # rolling back = repoint. Periodically sync the fork with upstream.
           extensions-version: org-v1
           llm-api-key: ${{ secrets.LLM_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          # The public skills repo ships generic uv/pytest/security guides that
-          # nudge the reviewer into installing deps and running the whole test
-          # suite (slow, and CI already does it). The org baseline skill comes
-          # from extensions-repo below, so it still loads with this off.
           load-public-skills: 'false'
-          # use-sub-agents: 'true'   # optional: per-file review for very large PRs (costly)
-          # require-evidence: 'true' # optional: PRs must prove the change works end-to-end
 
       - name: Submit verdict (P1 gate)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # The job never checks the PR repo into the workspace, so gh cannot infer the
-          # repository from a git remote — point it at the caller repo explicitly.
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          AUTO_APPROVE: 'true'    # true = a review with no P1 approves the PR (current).
-                                   # Set 'false' to fall back to human-only approvals.
+          AUTO_APPROVE: 'true'    # true = a review with no Critical approves the PR.
         run: |
           sleep 10
-          BODY="$(gh pr view "$PR_NUMBER" --json reviews \
-            --jq '[.reviews[] | select(.author.login | contains("github-actions"))] | last | .body // ""')"
-          echo "----- latest bot review body -----"
+          # The plugin posts ONE review per run: event APPROVE/COMMENT/REQUEST_CHANGES,
+          # inline comments prefixed 🔴 Critical / 🟠 Important / 🟡 Suggestion.
+          # Derive the verdict from that, not from a model-written footer.
+          REVIEW="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")]
+                  | last')"
+          BODY="$(printf '%s' "$REVIEW" | jq -r '.body // ""')"
+          STATE="$(printf '%s' "$REVIEW" | jq -r '.state // ""')"
+          echo "----- latest bot review: $STATE -----"
           echo "$BODY"
           echo "----------------------------------"
-          # The model does not always spell the footer exactly as specified
-          # ("Verdict: approve" inside a sentence, "REQUEST CHANGES" with a
-          # space), and the plugin appends its own footer after the review body,
-          # so match case-insensitively anywhere in the body.
-          VERDICT_TEXT="$(printf '%s' "$BODY" | tr '[:upper:]' '[:lower:]')"
-          dismiss_bot_reviews() {   # $1 = jq condition over one review object
-            for rid in $(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and $1) | .id"); do
-              gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$rid/dismissals" \
-                -f message="Superseded by the automated verdict step." >/dev/null \
-                && echo "Dismissed bot review $rid"
-            done
-          }
-          if printf '%s' "$VERDICT_TEXT" | grep -qE 'verdict: *request[_ ]?changes'; then
+          INLINES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body] | join("\n")')"
+          CRITICAL=0
+          if printf '%s' "$INLINES" | grep -qE '🔴|critical'; then CRITICAL=1; fi
+          if printf '%s' "$BODY"   | grep -qiE '🔴|\bcritical\b'; then CRITICAL=1; fi
+          echo "critical_marker=$CRITICAL state=$STATE"
+
+          # Our own decision, posted as a second review so branch protection and
+          # humans see one authoritative line.
+          if [ "$CRITICAL" = 1 ] || [ "$STATE" = "CHANGES_REQUESTED" ]; then
             gh pr review "$PR_NUMBER" --request-changes \
-              --body "🔴 **Changes requested:** the automated review above found at least one P1 (must fix before merge)."
-          elif printf '%s' "$VERDICT_TEXT" | grep -qE 'verdict: *approve'; then
-            # Clear an earlier bot "changes requested" so a fixed PR is unblocked.
-            dismiss_bot_reviews '.state == "CHANGES_REQUESTED"'
+              --body "🔴 **Changes requested:** the automated review above found at least one Critical issue (must fix before merge)."
+          elif [ "$STATE" = "APPROVED" ] && [ "$CRITICAL" = 0 ]; then
             if [ "$AUTO_APPROVE" = 'true' ]; then
-              # The review plugin clicks Approve by itself when it finds nothing,
-              # so submit our own approval only if it has not already done so.
-              BOT_STATE="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" \
-                --jq '[.[] | select(.user.login == "github-actions[bot]")] | last | .state // ""')"
-              if [ "$BOT_STATE" = "APPROVED" ]; then
-                echo "Already approved by the bot review — nothing to submit."
-              else
-                gh pr review "$PR_NUMBER" --approve \
-                  --body "✅ **Approved:** no P1 findings in the automated review above."
-              fi
+              echo "Review state is APPROVED with no Critical marker — plugin already approved; nothing to submit."
             else
-              echo "Shadow mode: would approve (no P1 found)."
-              dismiss_bot_reviews '.state == "APPROVED"'
+              echo "Shadow mode: would approve (no Critical found)."
             fi
           else
-            echo "No verdict footer found in the bot review."
-            # Fail closed: an approval the policy cannot verify must not stand.
-            [ "$AUTO_APPROVE" = 'true' ] || dismiss_bot_reviews '.state == "APPROVED"'
+            # COMMENT, no review, or state/marker disagreement: fail closed.
+            echo "Inconclusive review (state=$STATE critical=$CRITICAL). Not approving."
+            gh pr review "$PR_NUMBER" --comment \
+              --body "⚠️ Automated review was inconclusive (state=$STATE). A human must decide."
           fi
+
           # Mark this PR as under AI review. The caller's `synchronize` trigger then
           # re-reviews every later push — no babysitting — scoped to labelled PRs.
           if [ -n "$BODY" ]; then
@@ -140,3 +124,46 @@ jobs:
                    -f description="Re-reviewed by the PR-review agent on every push" --silent >/dev/null
             gh pr edit "$PR_NUMBER" --add-label ai-review
           fi
+
+      - name: Emit review receipt
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          T0: ${{ steps.clock.outputs.t0 }}
+          MODEL: ${{ env.REVIEW_MODEL }}
+          SKILL_VERSION: ${{ env.REVIEW_SKILL_VERSION }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          PR="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" \
+            --json additions,deletions,changedFiles,author \
+            --jq '{additions,deletions,files:.changedFiles,author:.author.login}')"
+          REVIEW="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and .state != "PENDING")] | last | .state // "none"')"
+          COUNTS="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]") | .body]
+                  | {critical: (map(select(test("🔴"))) | length),
+                     important: (map(select(test("🟠"))) | length),
+                     suggestion: (map(select(test("🟡"))) | length)}')"
+          NOW=$(date +%s)
+          jq -n \
+            --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg repo "$GH_REPO" --argjson pr "$PR_NUMBER" \
+            --arg verdict "$REVIEW" --argjson c "$COUNTS" \
+            --argjson prj "$PR" --argjson dur "$(( NOW - ${T0:-$NOW} ))" \
+            --arg model "$MODEL" --arg skill "$SKILL_VERSION" --arg url "$RUN_URL" \
+            '{at:$at, repo:$repo, pr:$pr, verdict:$verdict,
+              critical:$c.critical, important:$c.important, suggestion:$c.suggestion,
+              additions:$prj.additions, deletions:$prj.deletions, files:$prj.files,
+              author:$prj.author, duration_s:$dur, model:$model,
+              skill_version:$skill, run_url:$url}' | tee -a receipt.jsonl
+
+      - name: Upload receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-receipt-${{ github.event.pull_request.number }}
+          path: receipt.jsonl
+          retention-days: 180
